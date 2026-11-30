@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import urllib.error
@@ -20,38 +21,138 @@ from app.config import (
     tile_url_template,
 )
 
-_HEADERS = {"User-Agent": "SatDroneLoc/1.0 (local visual localization)"}
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    )
+}
 _BLANK = None
+_CACHE_MIGRATED = False
+
+
+def cache_bucket(url: str) -> str:
+    return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:12]
+
+
+def source_max_zoom(provider: str) -> int:
+    """天地图影像服务最细到 18 级。"""
+    return 18 if provider == "tianditu" else 19
+
+
+def resolve_tile_url(provider: str, tianditu_tk: str = "", custom_url: str = "") -> str:
+    if provider == "tianditu":
+        token = tianditu_tk.strip()
+        if not token:
+            raise ValueError("还没有天地图密钥")
+        return (
+            "https://t0.tianditu.gov.cn/DataServer?T=img_w"
+            f"&x={{x}}&y={{y}}&l={{z}}&tk={token}"
+        )
+    if provider == "custom":
+        url = custom_url.strip()
+        if not all(token in url for token in ("{z}", "{x}", "{y}")):
+            raise ValueError("瓦片 URL 需要包含 {z}、{x}、{y}")
+        return url
+    return tile_url_template()
 
 
 def ensure_dirs() -> None:
     TILE_CACHE.mkdir(parents=True, exist_ok=True)
     GEOTIFF_CACHE.mkdir(parents=True, exist_ok=True)
     OFFLINE_DIR.mkdir(parents=True, exist_ok=True)
+    _migrate_legacy_cache()
+
+
+def _migrate_legacy_cache() -> None:
+    """旧缓存不区分影像源。归到 Esri 目录，避免切到天地图后仍读出 Esri。"""
+    global _CACHE_MIGRATED
+    if _CACHE_MIGRATED or not TILE_CACHE.is_dir():
+        return
+    legacy = [path for path in TILE_CACHE.iterdir() if path.is_dir() and path.name.isdigit()]
+    _CACHE_MIGRATED = True
+    if not legacy:
+        return
+    bucket = TILE_CACHE / cache_bucket(tile_url_template())
+    bucket.mkdir(parents=True, exist_ok=True)
+    for folder in legacy:
+        target = bucket / folder.name
+        if not target.exists():
+            folder.rename(target)
+
+
+def _empty_settings() -> dict:
+    return {
+        "provider": "esri",
+        "tianditu_tk": "",
+        "custom_url": "",
+        "tile_url": tile_url_template(),
+        "offline": None,
+    }
+
+
+def _read_settings() -> dict:
+    ensure_dirs()
+    if not SETTINGS_PATH.is_file():
+        return _empty_settings()
+    data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    base = _empty_settings()
+    base.update({key: data.get(key, base[key]) for key in base})
+    if not data.get("provider"):
+        saved = str(data.get("tile_url") or "")
+        if saved and saved != tile_url_template():
+            base["provider"] = "custom"
+            base["custom_url"] = saved
+    return base
 
 
 def load_settings() -> dict:
-    ensure_dirs()
-    if not SETTINGS_PATH.is_file():
-        return {"tile_url": tile_url_template(), "offline": None}
-    data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-    data.setdefault("tile_url", tile_url_template())
-    data.setdefault("offline", None)
+    data = _read_settings()
+    try:
+        data["tile_url"] = resolve_tile_url(
+            data["provider"], data.get("tianditu_tk") or "", data.get("custom_url") or ""
+        )
+    except ValueError:
+        data["provider"] = "esri"
+        data["tile_url"] = tile_url_template()
+    data["max_zoom"] = source_max_zoom(data["provider"])
     return data
 
 
 def save_settings(data: dict) -> dict:
-    ensure_dirs()
-    current = load_settings()
-    if "tile_url" in data and data["tile_url"]:
+    current = _read_settings()
+    if data.get("tianditu_tk"):
+        current["tianditu_tk"] = str(data["tianditu_tk"]).strip()
+    if data.get("provider") in {"esri", "tianditu", "custom"}:
+        current["provider"] = data["provider"]
+    if data.get("tile_url"):
         url = str(data["tile_url"]).strip()
         if not all(token in url for token in ("{z}", "{x}", "{y}")):
             raise ValueError("瓦片 URL 需要包含 {z}、{x}、{y}")
-        current["tile_url"] = url
+        current["custom_url"] = url
+        if data.get("provider") not in {"esri", "tianditu", "custom"}:
+            current["provider"] = "custom"
     if "offline" in data:
         current["offline"] = data["offline"]
+    current["tile_url"] = resolve_tile_url(
+        current["provider"],
+        current.get("tianditu_tk") or "",
+        current.get("custom_url") or "",
+    )
+    current["max_zoom"] = source_max_zoom(current["provider"])
     SETTINGS_PATH.write_text(
-        json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(
+            {
+                "provider": current["provider"],
+                "tianditu_tk": current["tianditu_tk"],
+                "custom_url": current.get("custom_url") or "",
+                "tile_url": current["tile_url"],
+                "offline": current.get("offline"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
     )
     return current
 
@@ -112,7 +213,7 @@ def read_mbtiles(path: Path, z: int, x: int, y: int) -> bytes | None:
 
 
 def _cache_path(z: int, x: int, y: int) -> Path:
-    return TILE_CACHE / str(z) / str(x) / f"{y}.png"
+    return TILE_CACHE / cache_bucket(load_settings()["tile_url"]) / str(z) / str(x) / f"{y}.png"
 
 
 def _download_png(z: int, x: int, y: int) -> bytes:

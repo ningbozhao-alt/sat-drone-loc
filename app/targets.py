@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from app.config import TARGETS_PATH
+from app.photos import remember_path, release_photo
 
 _LOCK = threading.Lock()
 
@@ -24,6 +25,10 @@ def upsert_target(item: dict, path: Path | None = None) -> dict:
         rows = _read(file)
         for index, row in enumerate(rows):
             if row["id"] == stored["id"]:
+                if not stored["image_path"]:
+                    stored["image_path"] = str(row.get("image_path") or "")
+                if not stored["footprint"]:
+                    stored["footprint"] = row.get("footprint") or []
                 rows[index] = stored
                 _write(file, rows)
                 return stored
@@ -39,14 +44,25 @@ def delete_target(target_id: str, path: Path | None = None) -> bool:
         kept = [row for row in rows if row["id"] != target_id]
         if len(kept) == len(rows):
             return False
+        removed = next(row for row in rows if row["id"] == target_id)
         _write(file, kept)
+        still_used = any(row.get("image_path") == removed.get("image_path") for row in kept)
+        release_photo(str(removed.get("image_path") or ""), still_used)
         return True
 
 
 def clear_targets(path: Path | None = None) -> None:
     file = path or TARGETS_PATH
     with _LOCK:
+        rows = _read(file)
         _write(file, [])
+    seen: set[str] = set()
+    for row in rows:
+        image_path = str(row.get("image_path") or "")
+        if not image_path or image_path in seen:
+            continue
+        seen.add(image_path)
+        release_photo(image_path, False)
 
 
 def _normalize(item: dict) -> dict:
@@ -75,7 +91,29 @@ def _normalize(item: dict) -> dict:
         "lon": lon,
         "lat": lat,
         "kind": kind,
+        "image_path": remember_path(str(item.get("image_path") or "")),
+        "footprint": _footprint(item.get("footprint")),
     }
+
+
+def _footprint(value) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    points = []
+    for point in value[:4]:
+        try:
+            if isinstance(point, dict):
+                lon = float(point["lon"])
+                lat = float(point["lat"])
+            else:
+                lon = float(point[0])
+                lat = float(point[1])
+        except (TypeError, ValueError, KeyError, IndexError):
+            return []
+        if not (-180 <= lon <= 180 and -85 <= lat <= 85):
+            return []
+        points.append({"lon": lon, "lat": lat})
+    return points if len(points) == 4 else []
 
 
 def _read(path: Path) -> list[dict]:

@@ -11,30 +11,32 @@ from app.config import MAX_QUERY_SIDE, MAX_REPROJ_PX, MIN_INLIERS, MIN_NCC
 
 _SCALES = (1.0, 0.85, 1.15, 0.7, 1.4, 0.5, 2.0, 0.35, 3.0)
 _SEARCH_SIDE = 720
+_SMALL_SIDE = 400
+_STRONG_NCC = 0.8
+_SIFT_SIDE = 360
 
 
-def localize(mosaic_bgr: np.ndarray, query_bgr: np.ndarray) -> dict:
+def localize(
+    mosaic_bgr: np.ndarray,
+    query_bgr: np.ndarray,
+    query_gsd_m: float | None = None,
+    mosaic_gsd_m: float | None = None,
+) -> dict:
     """返回镶嵌图像素坐标、置信度和可保存的变换。失败时 ok 为 False。"""
     if mosaic_bgr is None or query_bgr is None or mosaic_bgr.size == 0 or query_bgr.size == 0:
         return _fail("图片为空")
-    working, pre_scale = _limit_query(query_bgr)
+    working, pre_scale = _limit_query(query_bgr, query_gsd_m, mosaic_gsd_m)
     coarse = _coarse_match(mosaic_bgr, working)
     if coarse is None:
         return _fail("未找到可靠的粗匹配位置")
     refined = _refine(mosaic_bgr, working, coarse)
     homography = _sift_homography(refined["scaled"], refined["window"])
-    if homography is None:
-        return _fail("内点不足", ncc=refined["score"])
-    matrix, inliers, median, good_count = homography
-    if inliers < MIN_INLIERS:
+    accepted = _accept_match(refined, homography)
+    if accepted is None:
+        inliers = 0 if homography is None else homography[1]
+        median = 0.0 if homography is None else homography[2]
         return _fail("内点不足", ncc=refined["score"], inliers=inliers, reproj=median)
-    if median > MAX_REPROJ_PX:
-        return _fail(
-            "重投影误差过大",
-            ncc=refined["score"],
-            inliers=inliers,
-            reproj=median,
-        )
+    matrix, inliers, median, good_count, from_coarse = accepted
     transform = {
         "pre_scale": pre_scale,
         "orient": refined["orient"].tolist(),
@@ -62,7 +64,10 @@ def localize(mosaic_bgr: np.ndarray, query_bgr: np.ndarray) -> dict:
     ratio = inliers / max(good_count, 1)
     reproj_term = max(0.0, 1.0 - median / MAX_REPROJ_PX)
     ncc_term = max(0.0, min(1.0, (refined["score"] - MIN_NCC) / (1.0 - MIN_NCC)))
-    confidence = 0.4 * ratio + 0.3 * reproj_term + 0.3 * ncc_term
+    if from_coarse:
+        confidence = 0.55 * ncc_term + 0.45 * float(refined["score"])
+    else:
+        confidence = 0.4 * ratio + 0.3 * reproj_term + 0.3 * ncc_term
     return {
         "ok": True,
         "reason": "",
@@ -95,12 +100,20 @@ def _fail(reason: str, ncc: float = 0.0, inliers: int = 0, reproj: float = 0.0) 
     }
 
 
-def _limit_query(query: np.ndarray) -> tuple[np.ndarray, float]:
+def _limit_query(
+    query: np.ndarray,
+    query_gsd_m: float | None = None,
+    mosaic_gsd_m: float | None = None,
+) -> tuple[np.ndarray, list[float]]:
     height, width = query.shape[:2]
-    long_side = max(height, width)
-    if long_side <= MAX_QUERY_SIDE:
+    scale = 1.0
+    if query_gsd_m and mosaic_gsd_m and query_gsd_m > 0 and mosaic_gsd_m > 0:
+        scale = min(1.0, query_gsd_m / mosaic_gsd_m)
+    long_side = max(height, width) * scale
+    if long_side <= MAX_QUERY_SIDE and scale >= 0.999:
         return query, [1.0, 1.0]
-    scale = MAX_QUERY_SIDE / long_side
+    if long_side > MAX_QUERY_SIDE:
+        scale *= MAX_QUERY_SIDE / long_side
     resized = cv2.resize(
         query,
         (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
@@ -148,6 +161,7 @@ def _refine(mosaic_bgr: np.ndarray, query_bgr: np.ndarray, coarse: dict) -> dict
         "scale_xy": [sw / ow, sh / oh],
         "x0": x0,
         "y0": y0,
+        "place": [coarse["x"], coarse["y"], coarse["w"], coarse["h"]],
         "score": coarse["score"],
         "angle": coarse["angle"],
         "scale": scale,
@@ -200,12 +214,52 @@ def _window(shape, coarse: dict) -> tuple[int, int, int, int]:
     return x0, y0, x1, y1
 
 
+def _is_small(shape) -> bool:
+    return max(shape[:2]) < _SMALL_SIDE
+
+
+def _needed_inliers(shape, good_count: int) -> int:
+    """大图仍要 30 对。小截图特征点少，按已有匹配的比例放宽。"""
+    if not _is_small(shape):
+        return MIN_INLIERS
+    return max(8, min(MIN_INLIERS, int(round(max(good_count, 1) * 0.45))))
+
+
+def _accept_match(refined: dict, homography):
+    small = _is_small(refined["scaled"].shape)
+    ncc = float(refined["score"])
+    if homography is not None:
+        matrix, inliers, median, good_count = homography
+        need = _needed_inliers(refined["scaled"].shape, good_count)
+        sift_ok = inliers >= need and median <= MAX_REPROJ_PX
+        if small and ncc < 0.55:
+            sift_ok = inliers >= MIN_INLIERS and median <= MAX_REPROJ_PX
+        if sift_ok:
+            return matrix, inliers, median, good_count, False
+    if small and ncc >= _STRONG_NCC:
+        return _translation_homography(refined), 0 if homography is None else homography[1], 0.0, 0 if homography is None else homography[3], True
+    return None
+
+
+def _translation_homography(refined: dict) -> np.ndarray:
+    x, y, width, height = refined["place"]
+    scaled_h, scaled_w = refined["scaled"].shape[:2]
+    scale_x = width / scaled_w if scaled_w else 1.0
+    scale_y = height / scaled_h if scaled_h else 1.0
+    return np.array(
+        [
+            [scale_x, 0.0, x - refined["x0"]],
+            [0.0, scale_y, y - refined["y0"]],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+
 def _sift_homography(src_bgr: np.ndarray, dst_bgr: np.ndarray):
     if src_bgr.size == 0 or dst_bgr.size == 0:
         return None
-    if src_bgr.shape[0] >= dst_bgr.shape[0] or src_bgr.shape[1] >= dst_bgr.shape[1]:
-        # 模板必须落在窗口内部，边界贴齐时留出 1 像素余量没有意义，SIFT 仍可在等尺寸上工作
-        pass
+    src_bgr, dst_bgr, enlarge = _enlarge_pair(src_bgr, dst_bgr)
     sift = cv2.SIFT_create(nfeatures=4000)
     keypoints_src, desc_src = sift.detectAndCompute(_gray(src_bgr), None)
     keypoints_dst, desc_dst = sift.detectAndCompute(_gray(dst_bgr), None)
@@ -220,7 +274,7 @@ def _sift_homography(src_bgr: np.ndarray, dst_bgr: np.ndarray):
         first, second = pair
         if first.distance < 0.75 * second.distance:
             good.append(first)
-    if len(good) < MIN_INLIERS:
+    if len(good) < 8:
         return None
     src_pts = np.float32([keypoints_src[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
     dst_pts = np.float32([keypoints_dst[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
@@ -233,7 +287,32 @@ def _sift_homography(src_bgr: np.ndarray, dst_bgr: np.ndarray):
     projected = cv2.perspectiveTransform(src_pts, matrix)
     error = np.linalg.norm((projected - dst_pts).reshape(-1, 2), axis=1)
     median = float(np.median(error[inlier_mask])) if inliers else 1e9
-    return matrix, inliers, median, len(good)
+    return _unmap_homography(matrix, enlarge), inliers, median, len(good)
+
+
+def _enlarge_pair(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """小截图放大后再提特征点，道路和田块边界才够用。"""
+    long_side = max(src.shape[:2])
+    if long_side >= _SIFT_SIDE:
+        return src, dst, 1.0
+    factor = min(3.0, _SIFT_SIDE / long_side)
+
+    def grow(image: np.ndarray) -> np.ndarray:
+        return cv2.resize(
+            image,
+            (max(1, int(round(image.shape[1] * factor))), max(1, int(round(image.shape[0] * factor)))),
+            interpolation=cv2.INTER_CUBIC,
+        )
+
+    return grow(src), grow(dst), factor
+
+
+def _unmap_homography(matrix: np.ndarray, factor: float) -> np.ndarray:
+    if abs(factor - 1.0) < 1e-6:
+        return matrix
+    scale = np.diag([factor, factor, 1.0])
+    inverse = np.diag([1.0 / factor, 1.0 / factor, 1.0])
+    return inverse @ matrix @ scale
 
 
 def _map_points(transform: dict, points: np.ndarray) -> np.ndarray:

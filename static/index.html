@@ -93,6 +93,24 @@
       text-align: left;
       font-size: 13px;
     }
+    .settings { position: relative; flex: none; }
+    .settings-toggle { flex: none; padding: 4px 12px; }
+    .settings-panel {
+      position: absolute;
+      z-index: 50;
+      top: calc(100% + 6px);
+      right: 0;
+      width: min(360px, 82vw);
+      max-height: calc(100vh - 64px);
+      overflow: auto;
+      padding: 12px 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+    }
+    .settings-panel > label:first-child { margin-top: 0; }
+    .settings-panel summary { cursor: pointer; color: var(--text); margin-top: 14px; }
     #map-hud {
       position: absolute;
       z-index: 6;
@@ -393,14 +411,36 @@
       </div>
     </nav>
     <form id="place-search" class="place-search" role="search">
-      <input id="place-query" type="search" placeholder="搜索在线地点" autocomplete="off" spellcheck="false">
+      <input id="place-query" type="search" placeholder="地名或经度, 纬度" autocomplete="off" spellcheck="false">
       <ul id="place-results" hidden></ul>
     </form>
+    <div class="settings">
+      <button id="settings-btn" class="settings-toggle" type="button" aria-expanded="false" aria-controls="settings-panel">设置</button>
+      <div id="settings-panel" class="settings-panel" hidden>
+        <label for="provider">在线影像</label>
+        <select id="provider">
+          <option value="esri">Esri 影像</option>
+          <option value="tianditu">天地图影像</option>
+        </select>
+        <details open>
+          <summary>离线底图与瓦片地址</summary>
+          <label for="tile-url">瓦片 URL 模板</label>
+          <input id="tile-url" type="text" spellcheck="false">
+          <button id="save-url" type="button" style="margin-top:8px;width:100%">保存瓦片地址</button>
+          <label for="xyz">本机 XYZ 目录</label>
+          <input id="xyz" type="text" placeholder="E:\maps\xyz">
+          <button id="use-xyz" type="button" style="margin-top:8px;width:100%">使用该目录</button>
+          <label for="pack">上传 MBTiles 或 GeoTIFF</label>
+          <input id="pack" type="file" accept=".mbtiles,.tif,.tiff">
+          <button id="use-pack" type="button" style="margin-top:8px;width:100%">导入离线包</button>
+        </details>
+      </div>
+    </div>
   </header>
   <div id="map"></div>
   <button id="panel-toggle" type="button" aria-expanded="true" aria-label="隐藏信息栏" title="隐藏信息栏"><span class="tri"></span></button>
   <aside>
-    <p class="lead">画出任务区，建立搜索底图，上传一张近垂直航拍。单击标绘点查看经纬度，双击可编辑名称和备注。</p>
+    <p class="lead">上传航拍后，有经纬度就直接标到地图上；读不到再在搜索底图里匹配。在线、已缓存、离线都可以。</p>
 
     <label for="mode">底图来源</label>
     <select id="mode">
@@ -463,19 +503,6 @@
         </table>
       </div>
     </section>
-
-    <details>
-      <summary>离线底图与瓦片地址</summary>
-      <label for="tile-url">瓦片 URL 模板</label>
-      <input id="tile-url" type="text" spellcheck="false">
-      <button id="save-url" type="button" style="margin-top:8px;width:100%">保存瓦片地址</button>
-      <label for="xyz">本机 XYZ 目录</label>
-      <input id="xyz" type="text" placeholder="E:\maps\xyz">
-      <button id="use-xyz" type="button" style="margin-top:8px;width:100%">使用该目录</button>
-      <label for="pack">上传 MBTiles 或 GeoTIFF</label>
-      <input id="pack" type="file" accept=".mbtiles,.tif,.tiff">
-      <button id="use-pack" type="button" style="margin-top:8px;width:100%">导入离线包</button>
-    </details>
   </aside>
   <script src="/static/vendor/maplibre-gl.js"></script>
   <script>
@@ -485,15 +512,21 @@
     const resultEl = document.querySelector("#result");
     const shot = document.querySelector("#shot");
     let mode = "online";
+    let jobId = null;
     let drawMode = false;
     let dragStart = null;
     let aoi = null;
-    let jobId = null;
+    let photoGsd = null;
+    let photoLocate = null;
+    let currentImagePath = "";
+    let currentFootprint = [];
+    let provider = "esri";
+    let sourceMaxZoom = 19;
     let localized = false;
     let markFeatures = [];
 
     function tileTemplate() {
-      return `/tiles/{z}/{x}/{y}.png?mode=${encodeURIComponent(mode)}`;
+      return `/tiles/{z}/{x}/{y}.png?mode=${encodeURIComponent(mode)}&src=${encodeURIComponent(provider)}`;
     }
 
     const map = new maplibregl.Map({
@@ -505,6 +538,7 @@
             type: "raster",
             tiles: [tileTemplate()],
             tileSize: 256,
+            maxzoom: 19,
             attribution: "影像来自当前瓦片源"
           }
         },
@@ -566,7 +600,8 @@
     map.dragRotate.disable();
     map.touchZoomRotate.disableRotation();
 
-    map.on("load", () => {
+    map.on("load", async () => {
+      await loadSettings();
       map.addSource("aoi", { type: "geojson", data: emptyCollection() });
       map.addLayer({
         id: "aoi-fill",
@@ -882,11 +917,30 @@
     const placeResults = document.querySelector("#place-results");
     let placeTimer = 0;
 
+    function parseLonLat(text) {
+      const labeled = text.match(/经度\s*[：:]?\s*([+-]?\d+(?:\.\d+)?)[\s\S]{0,12}?纬度\s*[：:]?\s*([+-]?\d+(?:\.\d+)?)/);
+      if (labeled) return validLonLat(Number(labeled[1]), Number(labeled[2]));
+      const reversed = text.match(/纬度\s*[：:]?\s*([+-]?\d+(?:\.\d+)?)[\s\S]{0,12}?经度\s*[：:]?\s*([+-]?\d+(?:\.\d+)?)/);
+      if (reversed) return validLonLat(Number(reversed[2]), Number(reversed[1]));
+      if (/[\u4e00-\u9fff]/.test(text)) return null;
+      const numbers = text.match(/[+-]?\d+(?:\.\d+)?/g);
+      if (!numbers || numbers.length !== 2) return null;
+      const first = Number(numbers[0]);
+      const second = Number(numbers[1]);
+      if (Math.abs(first) > 90 && Math.abs(second) <= 90) return validLonLat(first, second);
+      if (Math.abs(second) > 90 && Math.abs(first) <= 90) return validLonLat(second, first);
+      return validLonLat(first, second);
+    }
+
+    function validLonLat(lon, lat) {
+      if (lon < -180 || lon > 180 || lat < -90 || lat > 90) return null;
+      return { lon, lat };
+    }
+
     function syncPlaceSearch() {
-      const online = mode === "online";
-      placeQuery.disabled = !online;
-      placeQuery.placeholder = online ? "搜索在线地点" : "仅在线底图可搜索地点";
-      if (!online) placeResults.hidden = true;
+      placeQuery.disabled = false;
+      placeQuery.placeholder = mode === "online" ? "地名或经度, 纬度" : "经度, 纬度";
+      if (mode !== "online") placeResults.hidden = true;
     }
 
     function renderPlaces(places) {
@@ -908,7 +962,10 @@
         button.addEventListener("click", () => {
           placeResults.hidden = true;
           placeQuery.value = place.name;
-          map.flyTo({ center: [place.lon, place.lat], zoom: Math.max(map.getZoom(), 13) });
+          map.flyTo({
+            center: [place.lon, place.lat],
+            zoom: Math.max(map.getZoom(), place.zoom || 13)
+          });
         });
         item.appendChild(button);
         placeResults.appendChild(item);
@@ -916,33 +973,65 @@
       placeResults.hidden = false;
     }
 
-    async function searchPlaces() {
+    async function searchPlaces(announce) {
       const query = placeQuery.value.trim();
-      if (mode !== "online" || query.length < 2) {
+      const point = parseLonLat(query);
+      if (point) {
+        renderPlaces([{
+          name: `${point.lon.toFixed(6)}, ${point.lat.toFixed(6)}`,
+          label: `经度 ${point.lon.toFixed(6)}  纬度 ${point.lat.toFixed(6)}`,
+          lon: point.lon,
+          lat: point.lat,
+          zoom: 16
+        }]);
+        return point;
+      }
+      if (!query || (mode === "online" && query.length < 2)) {
         placeResults.hidden = true;
-        return;
+        return null;
+      }
+      if (mode !== "online") {
+        placeResults.hidden = true;
+        if (announce) setStatus("离线底图只能按经纬度定位，地名搜索需要在线底图", "bad");
+        return null;
       }
       const response = await fetch("/api/geocode?q=" + encodeURIComponent(query));
       if (!response.ok) {
         setStatus(await readError(response), "bad");
-        return;
+        return null;
       }
       renderPlaces(await response.json());
+      return null;
     }
 
     placeQuery.addEventListener("input", () => {
       window.clearTimeout(placeTimer);
-      placeTimer = window.setTimeout(searchPlaces, 300);
+      placeTimer = window.setTimeout(() => searchPlaces(false), 300);
     });
-    document.querySelector("#place-search").addEventListener("submit", (event) => {
+    document.querySelector("#place-search").addEventListener("submit", async (event) => {
       event.preventDefault();
       window.clearTimeout(placeTimer);
-      searchPlaces();
+      const point = await searchPlaces(true);
+      if (!point) return;
+      placeResults.hidden = true;
+      map.flyTo({ center: [point.lon, point.lat], zoom: Math.max(map.getZoom(), 16) });
     });
     document.addEventListener("pointerdown", (event) => {
       if (!document.querySelector("#place-search").contains(event.target)) placeResults.hidden = true;
     });
     syncPlaceSearch();
+
+    const settingsBtn = document.querySelector("#settings-btn");
+    const settingsPanel = document.querySelector("#settings-panel");
+    function setSettingsOpen(open) {
+      settingsPanel.hidden = !open;
+      settingsBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    settingsBtn.addEventListener("click", () => setSettingsOpen(settingsPanel.hidden));
+    document.addEventListener("pointerdown", (event) => {
+      if (settingsPanel.hidden || event.target.closest(".settings")) return;
+      setSettingsOpen(false);
+    });
 
     function busy(on) {
       for (const id of ["build", "go", "check", "draw", "clear"]) {
@@ -959,6 +1048,40 @@
       }
     }
 
+    document.querySelector("#file").addEventListener("change", () => inspectPhoto());
+
+    async function inspectPhoto() {
+      const file = document.querySelector("#file").files[0];
+      photoLocate = null;
+      if (!file) return;
+      setStatus("正在读取照片并复制到本机…");
+      const body = new FormData();
+      body.append("file", file);
+      const response = await fetch("/api/photo", { method: "POST", body });
+      if (!response.ok) {
+        setStatus(await readError(response), "bad");
+        return;
+      }
+      const data = await response.json();
+      currentImagePath = data.image_path || "";
+      photoGsd = data.gsd_m || null;
+      showShot(currentImagePath, false);
+      if (!data.has_gps) {
+        clearPhotoOverlay();
+        const hint = photoGsd ? "已读到相机参数，建立搜索底图时会按这张照片选层级。" : "没有读到经纬度和相机参数。";
+        setStatus(`照片已复制到本机。没有经纬度，需要瓦片匹配。${hint}`);
+        return;
+      }
+      photoLocate = data;
+      clearMarks();
+      localized = true;
+      resultEl.textContent = formatResult({ ...data, ok: true, source: "metadata" });
+      showPlacement(data);
+      showShot(currentImagePath, true);
+      const draped = data.footprint && data.footprint.length >= 4;
+      setStatus(draped ? "照片已复制到本机，已标出位置并贴到地面范围上。" : "照片已复制到本机，已按照片属性标出位置。", "good");
+    }
+
     document.querySelector("#build").addEventListener("click", async () => {
       if (!aoi) {
         setStatus("请先画任务区", "bad");
@@ -966,22 +1089,31 @@
       }
       busy(true);
       setStatus("正在读取瓦片并拼接搜索底图…");
+      const placed = photoLocate;
       clearMarks();
       localized = false;
       try {
         const response = await fetch("/api/aoi", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...aoi, source: mode })
+          body: JSON.stringify({
+            ...aoi,
+            source: mode,
+            target_gsd_m: photoGsd
+          })
         });
         if (!response.ok) throw new Error(await readError(response));
         const data = await response.json();
         jobId = data.job_id;
-        setStatus(`底图已建立。zoom ${data.zoom}，${data.width}×${data.height}，地面分辨率 ${data.gsd_m} 米/像素`, "good");
+        setStatus(`底图已建立。zoom ${data.zoom}，${data.width}×${data.height}，地面分辨率 ${data.gsd_m} 米/像素${photoGsd ? "（按航拍分辨率选取）" : ""}`, "good");
         resultEl.textContent = `瓦片 ${data.tile_count} 张`;
       } catch (err) {
         setStatus(err.message, "bad");
       } finally {
+        if (placed) {
+          localized = true;
+          showPlacement(placed);
+        }
         busy(false);
       }
     });
@@ -1035,7 +1167,9 @@
         id: "m" + (++markSeq),
         targetId: saved ? saved.id : crypto.randomUUID(),
         name: saved ? saved.name : "",
-        note: saved ? (saved.note || "") : ""
+        note: saved ? (saved.note || "") : "",
+        image_path: saved ? (saved.image_path || "") : (currentImagePath || ""),
+        footprint: saved && saved.footprint && saved.footprint.length ? saved.footprint : (currentFootprint || [])
       };
       if (!saved && kind === "center") properties.name = "图像中心";
       if (!saved && kind === "target") {
@@ -1065,6 +1199,8 @@
         existing.properties.note = item.note || "";
         existing.properties.lon = item.lon;
         existing.properties.lat = item.lat;
+        existing.properties.image_path = item.image_path || "";
+        existing.properties.footprint = item.footprint || [];
         existing.geometry.coordinates = [item.lon, item.lat];
         publishMarks();
         return existing;
@@ -1090,7 +1226,9 @@
           note: props.note || "",
           lon: props.lon,
           lat: props.lat,
-          kind: props.kind
+          kind: props.kind,
+          image_path: props.image_path || "",
+          footprint: props.footprint || []
         })
       });
       if (!response.ok) {
@@ -1111,7 +1249,7 @@
       if (!savedTargets.length) {
         const empty = document.createElement("tr");
         empty.className = "empty";
-        empty.innerHTML = `<td colspan="5">还没有定位目标。双击一行可回到地图。</td>`;
+        empty.innerHTML = `<td colspan="5">还没有定位目标。单击一行可回到地图上的位置。</td>`;
         list.appendChild(empty);
         return;
       }
@@ -1119,7 +1257,7 @@
         const row = document.createElement("tr");
         const kind = item.kind === "center" ? "center" : "target";
         row.className = "data";
-        row.title = "双击回到地图上的这个点";
+        row.title = "单击回到地图上的这个点，并在右侧显示航拍";
         row.innerHTML =
           `<td><span class="name-cell"><span class="pip ${kind}"></span><span></span></span></td>` +
           `<td class="num"></td><td class="num"></td><td class="note"></td>` +
@@ -1129,7 +1267,7 @@
         nums[0].textContent = Number(item.lon).toFixed(6);
         nums[1].textContent = Number(item.lat).toFixed(6);
         row.querySelector(".note").textContent = item.note || "";
-        row.addEventListener("dblclick", (event) => {
+        row.addEventListener("click", (event) => {
           if (event.target.closest("button")) return;
           focusTarget(item.id);
         });
@@ -1149,8 +1287,31 @@
       const item = savedTargets.find((row) => row.id === id);
       if (!item) return;
       const feature = ensureMark(item);
-      map.flyTo({ center: [item.lon, item.lat], zoom: Math.max(map.getZoom(), 15) });
       openPointPopup([item.lon, item.lat], feature.properties.id);
+      map.flyTo({ center: [item.lon, item.lat], zoom: Math.max(map.getZoom(), 16) });
+      currentImagePath = item.image_path || "";
+      showShot(currentImagePath, false);
+      if (currentImagePath) {
+        shot.scrollIntoView({ block: "nearest" });
+        setStatus(`已回到「${item.name || "目标"}」，航拍显示在右侧。`);
+      } else {
+        setStatus(`已回到「${item.name || "目标"}」。这条记录没有航拍图片。`);
+      }
+    }
+
+    function fitFootprint(footprint, center, viewZoom) {
+      if (footprint && footprint.length >= 4) {
+        const bounds = new maplibregl.LngLatBounds();
+        footprint.forEach((point) => bounds.extend([point.lon, point.lat]));
+        map.fitBounds(bounds, { padding: 90, maxZoom: 19, duration: 700 });
+        return;
+      }
+      if (center) {
+        map.flyTo({
+          center: [center.lon, center.lat],
+          zoom: Math.max(map.getZoom(), viewZoom || 16)
+        });
+      }
     }
 
     let reportSubject = null;
@@ -1199,20 +1360,31 @@
       if (!menu.hidden && !menu.contains(event.target)) closeReportMenu();
     });
     window.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") closeReportMenu();
+      if (event.key === "Escape") {
+        closeReportMenu();
+        setSettingsOpen(false);
+      }
     });
 
     async function removeSavedTarget(id) {
+      const item = savedTargets.find((row) => row.id === id);
       const response = await fetch("/api/targets/" + id, { method: "DELETE" });
       if (!response.ok) {
         setStatus(await readError(response), "bad");
         return;
       }
-      savedTargets = savedTargets.filter((item) => item.id !== id);
+      const stillUsesPhoto = item && savedTargets.some((row) => row.id !== id && row.image_path && row.image_path === item.image_path);
+      savedTargets = savedTargets.filter((row) => row.id !== id);
       markFeatures = markFeatures.filter((feature) => feature.properties.targetId !== id);
       publishMarks();
       closePointPopup();
       renderTargetList();
+      if (item && item.image_path && item.image_path === currentImagePath && !stillUsesPhoto) {
+        currentImagePath = "";
+        currentFootprint = [];
+        showShot("", false);
+        clearPhotoOverlay();
+      }
     }
 
     document.querySelector("#clear-targets").addEventListener("click", async () => {
@@ -1227,6 +1399,10 @@
       publishMarks();
       closePointPopup();
       renderTargetList();
+      currentImagePath = "";
+      currentFootprint = [];
+      showShot("", false);
+      clearPhotoOverlay();
       setStatus("目标列表已清空");
     });
 
@@ -1249,12 +1425,14 @@
       document.querySelector("#aoi-banner").hidden = true;
       aoiSizeMarker.remove();
       clearMarks();
+      clearPhotoOverlay();
       resultEl.textContent = "";
-      shot.removeAttribute("src");
-      shot.style.display = "none";
-      document.querySelector("#shot-hint").style.display = "none";
+      showShot("", false);
+      photoGsd = null;
+      photoLocate = null;
+      currentImagePath = "";
       document.querySelector("#file").value = "";
-      setStatus("已清除任务区和当前标绘。目标列表仍保留，双击列表可回到该位置。");
+      setStatus("已清除任务区、标绘和贴上的航拍。目标列表仍保留，单击列表可回到该位置。");
     }
 
     document.querySelector("#clear").addEventListener("click", clearPlot);
@@ -1262,6 +1440,25 @@
     function formatResult(data) {
       if (!data.ok) return data.reason || "定位失败";
       const c = data.center;
+      if (data.source === "metadata") {
+        const lines = [
+          "来源 照片属性",
+          `中心 ${c.lon.toFixed(6)}, ${c.lat.toFixed(6)}`
+        ];
+        if (data.camera) lines.push(`相机 ${data.camera}`);
+        if (data.relative_altitude_m != null) lines.push(`相对高度 ${Number(data.relative_altitude_m).toFixed(1)} 米`);
+        if (data.gsd_m) lines.push(`地面分辨率 ${(data.gsd_m * 100).toFixed(2)} 厘米/像素`);
+        if (data.yaw_deg != null) {
+          const heading = `航向 ${Number(data.yaw_deg).toFixed(1)}°（相对真北）`;
+          lines.push(data.declination_deg ? `${heading}，已按磁偏角改正` : heading);
+        }
+        if (data.gimbal_pitch_deg != null) lines.push(`云台俯仰 ${Number(data.gimbal_pitch_deg).toFixed(1)}°`);
+        if (data.reason) lines.push(data.reason);
+        (data.footprint || []).forEach((p, i) => {
+          lines.push(`角${i + 1} ${p.lon.toFixed(6)}, ${p.lat.toFixed(6)}`);
+        });
+        return lines.join("\n");
+      }
       const lines = [
         `中心 ${c.lon.toFixed(6)}, ${c.lat.toFixed(6)}`,
         `内点 ${data.inliers}，重投影 ${data.reproj_error_px.toFixed(2)} px`,
@@ -1273,43 +1470,100 @@
       return lines.join("\n");
     }
 
-    document.querySelector("#go").addEventListener("click", async () => {
-      if (!jobId) {
-        setStatus("请先建立搜索底图", "bad");
+    function showShot(path, interactive) {
+      shot.dataset.path = path || "";
+      shot.dataset.interactive = interactive ? "1" : "0";
+      if (!path) {
+        shot.removeAttribute("src");
+        shot.style.display = "none";
+        document.querySelector("#shot-hint").style.display = "none";
         return;
       }
+      shot.onload = () => { shot.style.display = "block"; };
+      shot.onerror = () => {
+        shot.removeAttribute("src");
+        shot.style.display = "none";
+        document.querySelector("#shot-hint").style.display = "none";
+      };
+      shot.src = "/api/local-image?path=" + encodeURIComponent(path);
+      document.querySelector("#shot-hint").style.display = interactive ? "block" : "none";
+    }
+
+    function clearPhotoOverlay() {
+      if (map.getLayer("photo-overlay")) map.removeLayer("photo-overlay");
+      if (map.getSource("photo-overlay")) map.removeSource("photo-overlay");
+    }
+
+    function showPhotoOverlay(footprint) {
+      if (!currentImagePath || !footprint || footprint.length < 4) {
+        clearPhotoOverlay();
+        return;
+      }
+      const coordinates = footprint.slice(0, 4).map((point) => [point.lon, point.lat]);
+      const url = "/api/local-image?path=" + encodeURIComponent(currentImagePath) + "&max_side=1024";
+      const existing = map.getSource("photo-overlay");
+      if (existing && existing.updateImage) {
+        existing.updateImage({ url, coordinates });
+        return;
+      }
+      clearPhotoOverlay();
+      map.addSource("photo-overlay", { type: "image", url, coordinates });
+      map.addLayer({
+        id: "photo-overlay",
+        type: "raster",
+        source: "photo-overlay",
+        paint: { "raster-opacity": 1, "raster-fade-duration": 0 }
+      }, map.getLayer("foot") ? "foot" : undefined);
+    }
+
+    function showPlacement(data) {
+      currentFootprint = data.footprint || [];
+      if (currentFootprint.length) {
+        const ringCoords = currentFootprint.map((p) => [p.lon, p.lat]);
+        ringCoords.push(ringCoords[0]);
+        addMark("foot", null, null, { type: "LineString", coordinates: ringCoords });
+      }
+      addMark("center", data.center.lon, data.center.lat);
+      showPhotoOverlay(currentFootprint);
+      fitFootprint(currentFootprint, data.center, data.view_zoom);
+    }
+
+    document.querySelector("#go").addEventListener("click", async () => {
       const file = document.querySelector("#file").files[0];
-      if (!file) {
-        setStatus("请选择航拍图片", "bad");
+      if (!file && !currentImagePath) {
+        setStatus("请先选择航拍图片", "bad");
         return;
       }
       busy(true);
-      setStatus("正在匹配…");
+      setStatus("正在读取照片并定位…");
       clearMarks();
+      clearPhotoOverlay();
       localized = false;
-      shot.src = URL.createObjectURL(file);
-      shot.style.display = "block";
-      document.querySelector("#shot-hint").style.display = "block";
+      photoLocate = null;
       try {
         const body = new FormData();
-        body.append("job_id", jobId);
-        body.append("file", file);
+        if (file) body.append("file", file);
+        else body.append("path", currentImagePath);
+        if (jobId) body.append("job_id", jobId);
         const response = await fetch("/api/localize", { method: "POST", body });
         if (!response.ok) throw new Error(await readError(response));
         const data = await response.json();
+        currentImagePath = data.image_path || currentImagePath;
+        if (data.gsd_m) photoGsd = data.gsd_m;
         resultEl.textContent = formatResult(data);
+        showShot(currentImagePath, false);
         if (!data.ok) {
           localized = false;
           setStatus(data.reason || "置信度不足，未放置确定点", "bad");
           return;
         }
         localized = true;
-        const ringCoords = data.footprint.map((p) => [p.lon, p.lat]);
-        ringCoords.push(ringCoords[0]);
-        addMark("foot", null, null, { type: "LineString", coordinates: ringCoords });
-        addMark("center", data.center.lon, data.center.lat);
-        map.flyTo({ center: [data.center.lon, data.center.lat], zoom: Math.max(map.getZoom(), 15) });
-        setStatus("已标出图像中心。单击查看经纬度，双击编辑名称和备注。", "good");
+        photoLocate = data.source === "metadata" ? data : null;
+        showPlacement(data);
+        showShot(currentImagePath, true);
+        const draped = data.footprint && data.footprint.length >= 4;
+        const placed = data.source === "metadata" ? "已按照片属性标出位置" : "已用瓦片匹配标出图像中心";
+        setStatus(draped ? `${placed}，并把航拍贴到地面范围上。` : `${placed}。`, "good");
       } catch (err) {
         setStatus(err.message, "bad");
       } finally {
@@ -1318,11 +1572,33 @@
     });
 
     shot.addEventListener("click", async (event) => {
-      if (!localized || !jobId) return;
+      if (!localized || shot.dataset.interactive !== "1") return;
       const rect = shot.getBoundingClientRect();
       const x = (event.clientX - rect.left) * shot.naturalWidth / rect.width;
       const y = (event.clientY - rect.top) * shot.naturalHeight / rect.height;
       try {
+        if (photoLocate && photoLocate.gsd_m) {
+          const response = await fetch("/api/photo-point", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              lon: photoLocate.center.lon,
+              lat: photoLocate.center.lat,
+              gsd_m: photoLocate.gsd_m,
+              yaw_deg: photoLocate.yaw_deg || 0,
+              width: photoLocate.width,
+              height: photoLocate.height,
+              x,
+              y
+            })
+          });
+          if (!response.ok) throw new Error(await readError(response));
+          const data = await response.json();
+          addMark("target", data.lon, data.lat);
+          resultEl.textContent += `\n目标点 ${data.lon.toFixed(6)}, ${data.lat.toFixed(6)}`;
+          return;
+        }
+        if (!jobId) return;
         const response = await fetch("/api/point", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1364,16 +1640,46 @@
       }
     });
 
+    function applyImagery(data) {
+      provider = data.provider === "tianditu" ? "tianditu" : (data.provider === "custom" ? provider : "esri");
+      if (data.provider === "esri" || data.provider === "tianditu") {
+        document.querySelector("#provider").value = data.provider;
+        provider = data.provider;
+      }
+      sourceMaxZoom = data.max_zoom || (provider === "tianditu" ? 18 : 19);
+      document.querySelector("#tile-url").value = data.tile_url || "";
+      const source = map.getSource("sat");
+      if (!source) return;
+      source.maxzoom = sourceMaxZoom;
+      if (source.setTiles) source.setTiles([tileTemplate()]);
+    }
+
     async function loadSettings() {
       const response = await fetch("/api/settings");
       if (!response.ok) return;
       const data = await response.json();
-      document.querySelector("#tile-url").value = data.tile_url || "";
+      applyImagery(data);
       if (data.offline && data.offline.kind === "xyz") {
         document.querySelector("#xyz").value = data.offline.path || "";
       }
     }
-    loadSettings();
+
+    document.querySelector("#provider").addEventListener("change", async () => {
+      const next = document.querySelector("#provider").value;
+      if (!next || next === provider) return;
+      const response = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: next })
+      });
+      if (!response.ok) {
+        setStatus(await readError(response), "bad");
+        document.querySelector("#provider").value = provider;
+        return;
+      }
+      applyImagery(await response.json());
+      setStatus(next === "tianditu" ? "已切换到天地图影像" : "已切换到 Esri 影像", "good");
+    });
 
     document.querySelector("#save-url").addEventListener("click", async () => {
       const tile_url = document.querySelector("#tile-url").value.trim();

@@ -10,9 +10,19 @@ from app.config import MAX_MOSAIC_SIDE
 from app.geo import gsd_m, mercator_m_per_px, mosaic_origin, select_zoom, tile_span
 
 
-def build_mosaic(fetch_tile, west: float, south: float, east: float, north: float) -> dict:
+def build_mosaic(
+    fetch_tile,
+    west: float,
+    south: float,
+    east: float,
+    north: float,
+    target_gsd_m: float | None = None,
+    max_zoom: int = 19,
+) -> dict:
     """fetch_tile(z, x, y) 返回 256×256 BGR。超出尺寸限制时抛出 ValueError。"""
-    zoom = select_zoom(west, south, east, north, MAX_MOSAIC_SIDE)
+    zoom = select_zoom(
+        west, south, east, north, MAX_MOSAIC_SIDE, target_gsd_m, max_zoom=max_zoom
+    )
     x0, y0, x1, y1, width, height = tile_span(west, south, east, north, zoom)
     coords = [(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
     tiles: dict[tuple[int, int], np.ndarray] = {}

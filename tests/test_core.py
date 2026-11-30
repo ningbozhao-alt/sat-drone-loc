@@ -140,6 +140,23 @@ class LocalizeTests(unittest.TestCase):
         result = localize(self.mosaic, foreign)
         self.assertFalse(result["ok"])
 
+    def test_small_crop_is_accepted(self):
+        height, width = 90, 130
+        x0 = self.mosaic.shape[1] // 2 - width // 2
+        y0 = self.mosaic.shape[0] // 2 - height // 2
+        crop = self.mosaic[y0 : y0 + height, x0 : x0 + width].copy()
+        result = localize(self.mosaic, crop)
+        self.assertTrue(result["ok"], result["reason"])
+        expected_x = x0 + (width - 1) / 2.0
+        expected_y = y0 + (height - 1) / 2.0
+        error = math.hypot(result["center_px"][0] - expected_x, result["center_px"][1] - expected_y)
+        self.assertLess(error, 8.0)
+
+    def test_small_unrelated_image_fails(self):
+        foreign = _scene(99, 140)
+        result = localize(self.mosaic, foreign)
+        self.assertFalse(result["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

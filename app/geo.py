@@ -49,25 +49,33 @@ def select_zoom(
     east: float,
     north: float,
     max_side: int = MAX_MOSAIC_SIDE,
+    target_gsd_m: float | None = None,
+    max_zoom: int = 19,
 ) -> int:
-    """选取地面分辨率约 1 米、镶嵌图长边不超过 max_side 的 zoom。"""
+    """选取接近目标地面分辨率、镶嵌图长边不超过 max_side 的 zoom。
+
+    未给目标时按约 1 米。航拍更细时允许用到约 0.2 米，以便选到影像源最细的一级。
+    """
     if not (west < east and south < north):
         raise ValueError("任务区范围无效，需要 west < east 且 south < north")
     if west < -180 or east > 180 or south < -85 or north > 85:
         raise ValueError("任务区经纬度超出可投影范围")
     lat = (south + north) / 2.0
+    target = TARGET_GSD_M if not target_gsd_m or target_gsd_m <= 0 else target_gsd_m
+    min_gsd = min(MIN_GSD_M, max(0.2, target))
     fitting: list[tuple[float, int]] = []
-    for zoom in range(19, 9, -1):
+    highest = min(19, max(10, int(max_zoom)))
+    for zoom in range(highest, 9, -1):
         _x0, _y0, _x1, _y1, width, height = tile_span(west, south, east, north, zoom)
         if width > max_side or height > max_side or width < 64 or height < 64:
             continue
         gsd = gsd_m(lat, zoom)
-        if MIN_GSD_M <= gsd <= MAX_GSD_M:
-            fitting.append((abs(gsd - TARGET_GSD_M), zoom))
+        if min_gsd <= gsd <= MAX_GSD_M:
+            fitting.append((abs(gsd - target), zoom))
     if not fitting:
         raise ValueError(
-            "任务区过大或过小。请画大约 5 公里见方的范围，"
-            "使地面分辨率落在 0.5–2 米，且镶嵌图长边不超过 8192 像素"
+            "任务区过大或过小。请缩小范围，"
+            "使镶嵌图长边不超过 8192 像素"
         )
     fitting.sort()
     return fitting[0][1]

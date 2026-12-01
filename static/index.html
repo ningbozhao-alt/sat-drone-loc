@@ -194,6 +194,9 @@
     }
     .lead { color: var(--muted); margin: 0 0 16px; }
     label { display: block; color: var(--muted); font-size: 12px; margin: 12px 0 6px; }
+    .overlay-opacity label span { color: var(--text); }
+    .overlay-opacity input[type="range"] { width: 100%; accent-color: var(--amber); }
+    .overlay-opacity input:disabled { opacity: 0.45; }
     select, input[type="text"], input[type="search"], input[type="file"] {
       width: 100%;
       background: #101614;
@@ -470,6 +473,14 @@
     </div>
     <img id="shot" alt="航拍预览">
     <p class="lead" id="shot-hint" style="display:none">定位成功后，点击照片追加目标点。地图上双击该点可改名称和备注。</p>
+    <div class="overlay-opacity">
+      <label for="overlay-alpha">贴图透明度 <span id="overlay-alpha-value">100%</span></label>
+      <input id="overlay-alpha" type="range" min="0" max="100" value="100" disabled>
+    </div>
+    <div class="overlay-opacity">
+      <label for="overlay-yaw" title="正值顺时针">贴图角度（正值顺时针） <span id="overlay-yaw-value">0.0°</span></label>
+      <input id="overlay-yaw" type="range" min="-180" max="180" step="0.1" value="0" disabled title="正值顺时针">
+    </div>
 
     <label>结果</label>
     <div id="status">等待任务区</div>
@@ -520,6 +531,9 @@
     let photoLocate = null;
     let currentImagePath = "";
     let currentFootprint = [];
+    let baseFootprint = [];
+    let overlayFootId = "";
+    let overlayCenterId = "";
     let provider = "esri";
     let sourceMaxZoom = 19;
     let localized = false;
@@ -621,7 +635,7 @@
         type: "line",
         source: "marks",
         filter: ["==", ["get", "kind"], "foot"],
-        paint: { "line-color": "#7dcea0", "line-width": 2 }
+        paint: { "line-color": "#d5efe4", "line-width": 1, "line-opacity": 0.15 }
       });
       map.addLayer({
         id: "center",
@@ -1067,6 +1081,7 @@
       photoGsd = data.gsd_m || null;
       showShot(currentImagePath, false);
       if (!data.has_gps) {
+        resetYawControl();
         clearPhotoOverlay();
         const hint = photoGsd ? "已读到相机参数，建立搜索底图时会按这张照片选层级。" : "没有读到经纬度和相机参数。";
         setStatus(`照片已复制到本机。没有经纬度，需要瓦片匹配。${hint}`);
@@ -1299,19 +1314,15 @@
       }
     }
 
-    function fitFootprint(footprint, center, viewZoom) {
-      if (footprint && footprint.length >= 4) {
-        const bounds = new maplibregl.LngLatBounds();
-        footprint.forEach((point) => bounds.extend([point.lon, point.lat]));
-        map.fitBounds(bounds, { padding: 90, maxZoom: 19, duration: 700 });
-        return;
+    function fitFootprint(footprint, center) {
+      let lon = center && center.lon;
+      let lat = center && center.lat;
+      if ((lon == null || lat == null) && footprint && footprint.length) {
+        lon = footprint.reduce((sum, point) => sum + point.lon, 0) / footprint.length;
+        lat = footprint.reduce((sum, point) => sum + point.lat, 0) / footprint.length;
       }
-      if (center) {
-        map.flyTo({
-          center: [center.lon, center.lat],
-          zoom: Math.max(map.getZoom(), viewZoom || 16)
-        });
-      }
+      if (lon == null || lat == null) return;
+      map.flyTo({ center: [lon, lat], zoom: 17, duration: 700 });
     }
 
     let reportSubject = null;
@@ -1382,6 +1393,7 @@
       if (item && item.image_path && item.image_path === currentImagePath && !stillUsesPhoto) {
         currentImagePath = "";
         currentFootprint = [];
+        resetYawControl();
         showShot("", false);
         clearPhotoOverlay();
       }
@@ -1401,6 +1413,7 @@
       renderTargetList();
       currentImagePath = "";
       currentFootprint = [];
+      resetYawControl();
       showShot("", false);
       clearPhotoOverlay();
       setStatus("目标列表已清空");
@@ -1425,6 +1438,7 @@
       document.querySelector("#aoi-banner").hidden = true;
       aoiSizeMarker.remove();
       clearMarks();
+      resetYawControl();
       clearPhotoOverlay();
       resultEl.textContent = "";
       showShot("", false);
@@ -1489,9 +1503,90 @@
       document.querySelector("#shot-hint").style.display = interactive ? "block" : "none";
     }
 
+    const overlayAlpha = document.querySelector("#overlay-alpha");
+    const overlayYaw = document.querySelector("#overlay-yaw");
+    const overlayYawValue = document.querySelector("#overlay-yaw-value");
+
+    function overlayOpacity() {
+      return Number(overlayAlpha.value) / 100;
+    }
+
+    function syncOverlayOpacity() {
+      document.querySelector("#overlay-alpha-value").textContent = overlayAlpha.value + "%";
+      if (map.getLayer("photo-overlay")) {
+        map.setPaintProperty("photo-overlay", "raster-opacity", overlayOpacity());
+      }
+    }
+
+    overlayAlpha.addEventListener("input", syncOverlayOpacity);
+
     function clearPhotoOverlay() {
       if (map.getLayer("photo-overlay")) map.removeLayer("photo-overlay");
       if (map.getSource("photo-overlay")) map.removeSource("photo-overlay");
+      overlayAlpha.disabled = true;
+      overlayYaw.disabled = true;
+    }
+
+    function formatYaw(degrees) {
+      const rounded = Math.round(degrees * 10) / 10;
+      if (Math.abs(rounded) < 0.05) return "0.0°";
+      return (rounded > 0 ? "+" : "") + rounded.toFixed(1) + "°";
+    }
+
+    function resetYawControl() {
+      baseFootprint = [];
+      currentFootprint = [];
+      overlayFootId = "";
+      overlayCenterId = "";
+      overlayYaw.value = "0";
+      overlayYawValue.textContent = "0.0°";
+      overlayYaw.disabled = true;
+    }
+
+    function rotateFootprint(footprint, degrees) {
+      const corners = footprint.slice(0, 4).map((point) => ({ lon: point.lon, lat: point.lat }));
+      if (corners.length < 4 || Math.abs(degrees) < 0.05) return corners;
+      const pivot = {
+        lon: corners.reduce((sum, point) => sum + point.lon, 0) / corners.length,
+        lat: corners.reduce((sum, point) => sum + point.lat, 0) / corners.length
+      };
+      const radians = degrees * Math.PI / 180;
+      const cos = Math.cos(radians);
+      const sin = Math.sin(radians);
+      const meters = 111320;
+      const cosLat = Math.cos(pivot.lat * Math.PI / 180) || 1;
+      return corners.map((point) => {
+        const east = (point.lon - pivot.lon) * meters * cosLat;
+        const north = (point.lat - pivot.lat) * meters;
+        const turnedEast = east * cos + north * sin;
+        const turnedNorth = -east * sin + north * cos;
+        return {
+          lon: pivot.lon + turnedEast / (meters * cosLat),
+          lat: pivot.lat + turnedNorth / meters
+        };
+      });
+    }
+
+    function syncFootRing(footprint) {
+      const feature = markFeatures.find((item) => item.properties.id === overlayFootId);
+      if (!feature || feature.geometry.type !== "LineString") return;
+      const ring = footprint.map((point) => [point.lon, point.lat]);
+      ring.push(ring[0]);
+      feature.geometry.coordinates = ring;
+      publishMarks();
+    }
+
+    function applyDisplayedYaw(persist) {
+      const degrees = Number(overlayYaw.value) || 0;
+      overlayYawValue.textContent = formatYaw(degrees);
+      if (baseFootprint.length < 4) return;
+      currentFootprint = rotateFootprint(baseFootprint, degrees);
+      showPhotoOverlay(currentFootprint);
+      syncFootRing(currentFootprint);
+      const feature = markFeatures.find((item) => item.properties.targetId === overlayCenterId);
+      if (!feature) return;
+      feature.properties.footprint = currentFootprint.map((point) => ({ lon: point.lon, lat: point.lat }));
+      if (persist) saveTarget(feature.properties);
     }
 
     function showPhotoOverlay(footprint) {
@@ -1502,28 +1597,46 @@
       const coordinates = footprint.slice(0, 4).map((point) => [point.lon, point.lat]);
       const url = "/api/local-image?path=" + encodeURIComponent(currentImagePath) + "&max_side=1024";
       const existing = map.getSource("photo-overlay");
-      if (existing && existing.updateImage) {
+      if (!(existing && existing.updateImage)) {
+        clearPhotoOverlay();
+        map.addSource("photo-overlay", { type: "image", url, coordinates });
+        map.addLayer({
+          id: "photo-overlay",
+          type: "raster",
+          source: "photo-overlay",
+          paint: { "raster-opacity": overlayOpacity(), "raster-fade-duration": 0 }
+        }, map.getLayer("foot") ? "foot" : undefined);
+      } else {
         existing.updateImage({ url, coordinates });
-        return;
+        syncOverlayOpacity();
       }
-      clearPhotoOverlay();
-      map.addSource("photo-overlay", { type: "image", url, coordinates });
-      map.addLayer({
-        id: "photo-overlay",
-        type: "raster",
-        source: "photo-overlay",
-        paint: { "raster-opacity": 1, "raster-fade-duration": 0 }
-      }, map.getLayer("foot") ? "foot" : undefined);
+      overlayAlpha.disabled = false;
+      overlayYaw.disabled = false;
     }
 
+    overlayYaw.addEventListener("input", () => applyDisplayedYaw(false));
+    overlayYaw.addEventListener("change", () => {
+      applyDisplayedYaw(true);
+      const degrees = Number(overlayYaw.value) || 0;
+      if (Math.abs(degrees) < 0.05) setStatus("贴图角度已回到照片航向。");
+      else if (degrees > 0) setStatus(`贴图已顺时针转动 ${degrees.toFixed(1)}°。`);
+      else setStatus(`贴图已逆时针转动 ${Math.abs(degrees).toFixed(1)}°。`);
+    });
+
     function showPlacement(data) {
-      currentFootprint = data.footprint || [];
+      baseFootprint = (data.footprint || []).slice(0, 4).map((point) => ({ lon: point.lon, lat: point.lat }));
+      overlayYaw.value = "0";
+      overlayYawValue.textContent = "0.0°";
+      currentFootprint = baseFootprint.map((point) => ({ lon: point.lon, lat: point.lat }));
+      overlayFootId = "";
       if (currentFootprint.length) {
         const ringCoords = currentFootprint.map((p) => [p.lon, p.lat]);
         ringCoords.push(ringCoords[0]);
-        addMark("foot", null, null, { type: "LineString", coordinates: ringCoords });
+        const foot = addMark("foot", null, null, { type: "LineString", coordinates: ringCoords });
+        overlayFootId = foot.properties.id;
       }
-      addMark("center", data.center.lon, data.center.lat);
+      const center = addMark("center", data.center.lon, data.center.lat);
+      overlayCenterId = center.properties.targetId;
       showPhotoOverlay(currentFootprint);
       fitFootprint(currentFootprint, data.center, data.view_zoom);
     }
@@ -1537,6 +1650,7 @@
       busy(true);
       setStatus("正在读取照片并定位…");
       clearMarks();
+      resetYawControl();
       clearPhotoOverlay();
       localized = false;
       photoLocate = null;
@@ -1585,7 +1699,10 @@
               lon: photoLocate.center.lon,
               lat: photoLocate.center.lat,
               gsd_m: photoLocate.gsd_m,
-              yaw_deg: photoLocate.yaw_deg || 0,
+              yaw_deg: (photoLocate.yaw_deg || 0) + (Number(overlayYaw.value) || 0),
+              pitch_deg: photoLocate.gimbal_pitch_deg == null ? -90 : photoLocate.gimbal_pitch_deg,
+              roll_deg: photoLocate.gimbal_roll_deg || 0,
+              altitude_m: photoLocate.relative_altitude_m,
               width: photoLocate.width,
               height: photoLocate.height,
               x,

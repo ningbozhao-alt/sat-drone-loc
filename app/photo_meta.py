@@ -32,6 +32,7 @@ def read_photo_meta(data: bytes) -> dict:
         gsd = relative / focal_px
     yaw = _float(xmp.get("GimbalYawDegree"))
     pitch = _float(xmp.get("GimbalPitchDegree"))
+    roll = _float(xmp.get("GimbalRollDegree"))
     payload = {
         "has_gps": lonlat is not None,
         "gsd_m": gsd,
@@ -40,6 +41,7 @@ def read_photo_meta(data: bytes) -> dict:
         "camera": xmp.get("Model") or "",
         "relative_altitude_m": relative,
         "gimbal_pitch_deg": pitch,
+        "gimbal_roll_deg": roll if roll is not None else 0.0,
         "yaw_deg": yaw if yaw is not None else 0.0,
         "declination_deg": 0.0,
         "center": None,
@@ -69,24 +71,82 @@ def footprint_corners(
     height: int,
     gsd_m: float,
     yaw_deg: float,
+    pitch_deg: float = -90.0,
+    roll_deg: float = 0.0,
+    altitude_m: float | None = None,
 ) -> list[tuple[float, float]]:
-    """图像四角。yaw_deg 是相对真北的顺时针角度，图像上方指向该方向。"""
+    """图像四角。偏航相对真北顺时针，横滚和俯仰按云台姿态投到水平地面。"""
     corners = []
     for px, py in ((0, 0), (width - 1, 0), (width - 1, height - 1), (0, height - 1)):
-        east, north = pixel_offset_meters(px, py, width, height, gsd_m, yaw_deg)
+        east, north = pixel_offset_meters(
+            px, py, width, height, gsd_m, yaw_deg, pitch_deg, roll_deg, altitude_m
+        )
         corners.append(offset_lonlat(lon, lat, east, north))
     return corners
 
 
 def pixel_offset_meters(
-    px: float, py: float, width: int, height: int, gsd_m: float, yaw_deg: float
+    px: float,
+    py: float,
+    width: int,
+    height: int,
+    gsd_m: float,
+    yaw_deg: float,
+    pitch_deg: float = -90.0,
+    roll_deg: float = 0.0,
+    altitude_m: float | None = None,
 ) -> tuple[float, float]:
-    forward = -((py - (height - 1) / 2.0) * gsd_m)
-    right = (px - (width - 1) / 2.0) * gsd_m
+    """像素相对图像中心的地面偏移。正横滚使图像上方顺时针离开偏航方向。"""
+    gsd = gsd_m if gsd_m and gsd_m > 0 else 1.0
+    height_m = altitude_m if altitude_m and altitude_m > 1 else 1.0
+    focal = height_m / gsd
+    optical, right, down = _camera_axes(yaw_deg, pitch_deg, roll_deg)
+    dx = (px - (width - 1) / 2.0) / focal
+    dy = (py - (height - 1) / 2.0) / focal
+    direction = (
+        optical[0] + dx * right[0] + dy * down[0],
+        optical[1] + dx * right[1] + dy * down[1],
+        optical[2] + dx * right[2] + dy * down[2],
+    )
+    if direction[2] >= -1e-6:
+        return 0.0, 0.0
+    distance = -height_m / direction[2]
+    return distance * direction[0], distance * direction[1]
+
+
+def _camera_axes(yaw_deg: float, pitch_deg: float, roll_deg: float):
+    """光轴、图像向右、图像向下。俯仰 -90 为垂直向下。"""
     yaw = math.radians(yaw_deg)
-    east = forward * math.sin(yaw) + right * math.cos(yaw)
-    north = forward * math.cos(yaw) - right * math.sin(yaw)
-    return east, north
+    tilt = math.radians(pitch_deg + 90.0)
+    roll = math.radians(roll_deg)
+    optical = (
+        math.sin(tilt) * math.sin(yaw),
+        math.sin(tilt) * math.cos(yaw),
+        -math.cos(tilt),
+    )
+    right = (math.cos(yaw), -math.sin(yaw), 0.0)
+    down = _cross(optical, right)
+    if abs(roll) > 1e-8:
+        right = _rotate(right, optical, roll)
+        down = _rotate(down, optical, roll)
+    return optical, right, down
+
+
+def _cross(left: tuple[float, float, float], right: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    )
+
+
+def _rotate(vector, axis, angle: float) -> tuple[float, float, float]:
+    cosine, sine = math.cos(angle), math.sin(angle)
+    crossed = _cross(axis, vector)
+    dot = axis[0] * vector[0] + axis[1] * vector[1] + axis[2] * vector[2]
+    return tuple(
+        vector[i] * cosine + crossed[i] * sine + axis[i] * dot * (1.0 - cosine) for i in range(3)
+    )
 
 
 def offset_lonlat(lon: float, lat: float, east_m: float, north_m: float) -> tuple[float, float]:
@@ -105,6 +165,7 @@ def _empty_photo() -> dict:
         "camera": "",
         "relative_altitude_m": None,
         "gimbal_pitch_deg": None,
+        "gimbal_roll_deg": 0.0,
         "yaw_deg": 0.0,
         "declination_deg": 0.0,
         "center": None,

@@ -1,4 +1,5 @@
 import io
+import math
 import unittest
 
 import numpy as np
@@ -38,6 +39,16 @@ class PhotoMetaTests(unittest.TestCase):
         self.assertEqual(len(corners), 4)
         self.assertGreater(corners[0][1], lat)
         self.assertGreater(corners[1][0], lon)
+
+    def test_positive_roll_turns_image_up_clockwise(self):
+        east, north = pixel_offset_meters(49.5, 0, 100, 50, 1.0, 0, -90, 90)
+        self.assertGreater(east, 20)
+        self.assertAlmostEqual(north, 0, delta=0.5)
+
+    def test_forward_pitch_moves_center_along_heading(self):
+        east, north = pixel_offset_meters(49.5, 24.5, 100, 50, 1.0, 0, -80, 0, 100)
+        self.assertAlmostEqual(east, 0, delta=0.2)
+        self.assertAlmostEqual(north, 100 * math.tan(math.radians(10)), delta=0.5)
 
     def test_xmp_without_gps(self):
         photo = read_photo_meta(_jpeg_with_xmp())

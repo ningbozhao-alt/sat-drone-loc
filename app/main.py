@@ -61,6 +61,9 @@ class PhotoPointBody(BaseModel):
     lat: float
     gsd_m: float
     yaw_deg: float = 0
+    pitch_deg: float = -90
+    roll_deg: float = 0
+    altitude_m: float | None = None
     width: int
     height: int
     x: float
@@ -299,7 +302,12 @@ async def localize_photo(
 @app.post("/api/photo-point")
 def photo_point(body: PhotoPointBody):
     east, north = pixel_offset_meters(
-        body.x, body.y, body.width, body.height, body.gsd_m, body.yaw_deg
+        body.x,
+        body.y,
+        body.width,
+        body.height,
+        body.gsd_m,
+        body.yaw_deg,
     )
     lon, lat = offset_lonlat(body.lon, body.lat, east, north)
     return {"ok": True, "lon": lon, "lat": lat}
@@ -440,7 +448,7 @@ def _from_photo(photo: dict) -> dict:
     return {
         "ok": True,
         "source": "metadata",
-        "reason": "俯仰较大，地面范围是按垂直拍摄估算的" if oblique else "",
+        "reason": "俯仰较大，地面范围按垂直拍摄估算，中心仍在飞机位置。" if oblique else "",
         "center": photo["center"],
         "footprint": photo["footprint"],
         "gsd_m": photo["gsd_m"],
@@ -452,6 +460,7 @@ def _from_photo(photo: dict) -> dict:
         "declination_deg": photo.get("declination_deg") or 0.0,
         "relative_altitude_m": photo["relative_altitude_m"],
         "gimbal_pitch_deg": photo["gimbal_pitch_deg"],
+        "gimbal_roll_deg": photo.get("gimbal_roll_deg") or 0.0,
     }
 
 
